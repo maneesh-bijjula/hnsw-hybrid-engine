@@ -35,3 +35,15 @@
 ## ADR-009: Crash-Safe Append-Only `CRC32C` WAL & Online Tombstone Compaction
 - **Decision:** Frame every live `UPSERT` and `DELETE` mutation in an append-only WAL (`[len][op][payload][crc32c]`, `sync_data()`), replay cleanly on startup while discarding torn or corrupt tail bytes, and expose `POST /api/v1/compact` to rebuild compact HNSW/BM25/SQ8/BQ indices, write an atomic CRC32C snapshot, and truncate the WAL.
 - **Why:** Keeps live mutations durable between snapshots without rewriting the full index on every write, and guarantees tombstone buildup never permanently degrades graph navigation.
+
+## ADR-010: Product Quantization (`PQ8×256` ADC) Completing the 4-Way Frontier
+- **Decision:** Partition 64-dim vectors into 8 subspaces × 256 learned centroids (`u8` codes = `8` bytes/vec, **`32.0×` compression**), precompute an `8×256` Asymmetric Distance Computation (`ADC`) LUT per query (`8` lookups + `7` adds/vector), and re-score top-80 candidates with FP32.
+- **Why:** Benchmarks empirically prove why production systems adopt PQ over raw binary hashing at lower dimensions: in nearly identical RAM (`12.5 KB` vs `12.8 KB`), `PQ8×256` hits **`93.5%` Recall@10** vs `86.0%` for `BQ` POPCNT.
+
+## ADR-011: 4-Shard Parallel Scatter-Gather (`std::thread::scope`) & Stage-3 Re-Ranking
+- **Decision:** Partition documents across 4 independent HNSW+BM25 shards queried in parallel via zero-cost scoped threads (`shard_latencies_us` + `skew_ratio` reported per query), followed by an optional deterministic Stage-3 re-ranker (`code_anchor`, `title_match`, `phrase_bigram`).
+- **Why:** Delivers realistic multi-stage RAG retrieval (`Recall → Fusion → Re-Rank`) and exposes real fan-out/fan-in tail-latency skew without adding async runtime dependencies.
+
+## ADR-012: Rank-Attribution `Explain`, Power-Iteration 2D PCA & Empirical SLA Auto-Tuner
+- **Decision:** Provide exact counterfactual `α` sensitivity (`POST /api/v1/explain`), 2-component covariance PCA (`POST /api/v1/pca`), and a live SLA solver (`POST /api/v1/autotune`) recommending the minimum-RAM `(quant, ef/rescore)` config meeting `(target_recall_pct, max_p95_us)`.
+- **Why:** Operationalizing hybrid search requires explainable ranking failures, visual cluster sanity checks, and empirical SLA tuning rather than manual guesswork.

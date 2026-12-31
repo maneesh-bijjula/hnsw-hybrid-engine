@@ -284,7 +284,9 @@ fn route(
 # HELP hhe_hnsw_edges Directed graph edges across all layers.\n# TYPE hhe_hnsw_edges gauge\nhhe_hnsw_edges {}\n\
 # HELP hhe_memory_bytes Approximate raw vector + adjacency memory bytes.\n# TYPE hhe_memory_bytes gauge\nhhe_memory_bytes {}\n\
 # HELP hhe_sq8_bytes Scalar-quantized SQ8 vector bytes (4x compression).\n# TYPE hhe_sq8_bytes gauge\nhhe_sq8_bytes {}\n\
+# HELP hhe_pq_bytes Product-quantized PQ8x256 code bytes (32x compression).\n# TYPE hhe_pq_bytes gauge\nhhe_pq_bytes {}\n\
 # HELP hhe_bq_bytes Binary-quantized BQ vector bytes (32x compression).\n# TYPE hhe_bq_bytes gauge\nhhe_bq_bytes {}\n\
+# HELP hhe_shards Parallel scatter-gather shards.\n# TYPE hhe_shards gauge\nhhe_shards {}\n\
 # HELP hhe_wal_records Pending WAL records since last compaction.\n# TYPE hhe_wal_records gauge\nhhe_wal_records {}\n\
 # HELP hhe_compactions_total Completed tombstone compactions.\n# TYPE hhe_compactions_total counter\nhhe_compactions_total {}\n\
 # HELP hhe_searches_total Total hybrid/vector/BM25 searches.\n# TYPE hhe_searches_total counter\nhhe_searches_total {}\n\
@@ -300,7 +302,9 @@ fn route(
                 eng.hnsw.edge_count(),
                 eng.hnsw.memory_bytes_approx(),
                 eng.sq8.memory_bytes(),
+                eng.pq.memory_bytes(),
                 eng.bq.memory_bytes(),
+                eng.sharded.shards.len(),
                 wal_recs,
                 comps,
                 searches,
@@ -370,9 +374,14 @@ fn route(
                 Json::Num(eng.sq8.memory_bytes() as f64 / 1024.0),
             );
             m.insert(
+                "pq_kb".into(),
+                Json::Num(eng.pq.memory_bytes() as f64 / 1024.0),
+            );
+            m.insert(
                 "bq_kb".into(),
                 Json::Num(eng.bq.memory_bytes() as f64 / 1024.0),
             );
+            m.insert("shards".into(), Json::Num(eng.sharded.shards.len() as f64));
             m.insert(
                 "searches_total".into(),
                 Json::Num(eng.metrics.searches_total.load(Ordering::Relaxed) as f64),
@@ -411,6 +420,14 @@ fn route(
                 .get("fusion_mode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("dbsf");
+            let use_sharded = json
+                .get("sharded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let use_rerank = json
+                .get("rerank")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let filter = SearchFilter {
                 tenant_id: json
                     .get("tenant_id")
@@ -429,7 +446,17 @@ fn route(
                     .map(|y| y as u16),
             };
             let eng = state.engine.read().unwrap();
-            match eng.search_arena_mode(query, fusion_mode, k, ef, k_rrf, alpha, &filter) {
+            match eng.search_arena_v3(
+                query,
+                fusion_mode,
+                use_sharded,
+                use_rerank,
+                k,
+                ef,
+                k_rrf,
+                alpha,
+                &filter,
+            ) {
                 Ok(resp) => ok_json(arena_to_json(&eng, &resp)),
                 Err(e) => err_json(400, "Bad Request", &e),
             }
@@ -626,6 +653,203 @@ fn route(
             root.insert("rows".into(), Json::Arr(rows));
             ok_json(Json::Obj(root))
         }
+        ("POST", "/api/v1/explain") => {
+            let body_str = match std::str::from_utf8(body) {
+                Ok(s) => s,
+                Err(_) => return err_json(400, "Bad Request", "invalid UTF-8 body"),
+            };
+            let json = match Json::parse(body_str) {
+                Ok(j) => j,
+                Err(e) => return err_json(400, "Bad Request", &e),
+            };
+            let query = json
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let doc_id = json.get("doc_id").and_then(|v| v.as_usize()).unwrap_or(0);
+            let mode = json
+                .get("fusion_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dbsf");
+            let alpha = json.get("alpha").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+            let k_rrf = json.get("k_rrf").and_then(|v| v.as_f64()).unwrap_or(60.0) as f32;
+            if query.is_empty() {
+                return err_json(400, "Bad Request", "query is required");
+            }
+            let filter = SearchFilter {
+                tenant_id: json
+                    .get("tenant_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                category: json
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                min_year: json
+                    .get("min_year")
+                    .and_then(|v| v.as_usize())
+                    .filter(|&y| y > 0)
+                    .map(|y| y as u16),
+            };
+            let eng = state.engine.read().unwrap();
+            match crate::explain::explain_rank(&eng, query, doc_id, mode, alpha, k_rrf, &filter) {
+                Ok(rep) => {
+                    let mut m = BTreeMap::new();
+                    m.insert("doc_id".into(), Json::Num(rep.doc_id as f64));
+                    m.insert("code_token".into(), Json::Str(rep.code_token));
+                    m.insert("title".into(), Json::Str(rep.title));
+                    m.insert("query".into(), Json::Str(rep.query));
+                    m.insert("fusion_mode".into(), Json::Str(rep.fusion_mode));
+                    m.insert(
+                        "current_rank".into(),
+                        rep.current_rank
+                            .map(|r| Json::Num(r as f64))
+                            .unwrap_or(Json::Null),
+                    );
+                    m.insert("current_alpha".into(), Json::Num(rep.current_alpha as f64));
+                    m.insert(
+                        "bm25_rank".into(),
+                        rep.bm25_rank
+                            .map(|r| Json::Num(r as f64))
+                            .unwrap_or(Json::Null),
+                    );
+                    m.insert("bm25_score".into(), Json::Num(rep.bm25_score as f64));
+                    m.insert(
+                        "hnsw_rank".into(),
+                        rep.hnsw_rank
+                            .map(|r| Json::Num(r as f64))
+                            .unwrap_or(Json::Null),
+                    );
+                    m.insert("cosine_sim".into(), Json::Num(rep.cosine_sim as f64));
+                    m.insert("fused_score".into(), Json::Num(rep.fused_score as f64));
+                    m.insert(
+                        "matched_terms".into(),
+                        Json::Arr(rep.matched_terms.into_iter().map(Json::Str).collect()),
+                    );
+                    m.insert(
+                        "flip_to_rank1_alpha".into(),
+                        rep.flip_to_rank1_alpha
+                            .map(|a| Json::Num(a as f64))
+                            .unwrap_or(Json::Null),
+                    );
+                    m.insert("summary".into(), Json::Str(rep.summary));
+                    m.insert(
+                        "topic_contribs".into(),
+                        Json::Arr(
+                            rep.topic_contribs
+                                .into_iter()
+                                .map(|tc| {
+                                    let mut tm = BTreeMap::new();
+                                    tm.insert("topic".into(), Json::Str(tc.topic.into()));
+                                    tm.insert(
+                                        "dot_contrib".into(),
+                                        Json::Num(tc.dot_contrib as f64),
+                                    );
+                                    tm.insert("share_pct".into(), Json::Num(tc.share_pct as f64));
+                                    Json::Obj(tm)
+                                })
+                                .collect(),
+                        ),
+                    );
+                    ok_json(Json::Obj(m))
+                }
+                Err(e) => err_json(404, "Not Found", &e),
+            }
+        }
+        ("POST", "/api/v1/autotune") => {
+            let body_str = std::str::from_utf8(body).unwrap_or("{}");
+            let json = Json::parse(body_str).unwrap_or(Json::Obj(BTreeMap::new()));
+            let target_recall = json
+                .get("target_recall_pct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(95.0) as f32;
+            let max_p95 = json
+                .get("max_p95_us")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(250.0) as f32;
+            let eng = state.engine.read().unwrap();
+            let rep = crate::autotune::autotune(&eng, target_recall, max_p95);
+            let cand_json = |c: &crate::autotune::TuneCandidate| {
+                let mut m = BTreeMap::new();
+                m.insert("quant".into(), Json::Str(c.quant.into()));
+                m.insert("ef_search".into(), Json::Num(c.ef_search as f64));
+                m.insert("rescore_k".into(), Json::Num(c.rescore_k as f64));
+                m.insert("vector_bytes".into(), Json::Num(c.vector_bytes as f64));
+                m.insert(
+                    "compression_ratio".into(),
+                    Json::Num(c.compression_ratio as f64),
+                );
+                m.insert("recall_at_10".into(), Json::Num(c.recall_at_10 as f64));
+                m.insert("p95_us".into(), Json::Num(c.p95_us as f64));
+                m.insert("meets_sla".into(), Json::Bool(c.meets_sla));
+                Json::Obj(m)
+            };
+            let mut root = BTreeMap::new();
+            root.insert(
+                "target_recall_pct".into(),
+                Json::Num(rep.target_recall_pct as f64),
+            );
+            root.insert("max_p95_us".into(), Json::Num(rep.max_p95_us as f64));
+            root.insert("sla_met".into(), Json::Bool(rep.sla_met));
+            root.insert(
+                "recommended_fusion".into(),
+                Json::Str(rep.recommended_fusion.into()),
+            );
+            root.insert("recommended".into(), cand_json(&rep.recommended));
+            root.insert(
+                "candidates".into(),
+                Json::Arr(rep.candidates.iter().map(cand_json).collect()),
+            );
+            ok_json(Json::Obj(root))
+        }
+        ("POST", "/api/v1/pca") => {
+            let body_str = std::str::from_utf8(body).unwrap_or("{}");
+            let json = Json::parse(body_str).unwrap_or(Json::Obj(BTreeMap::new()));
+            let query = json
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ERR-4091-ZK");
+            let eng = state.engine.read().unwrap();
+            let qvec = crate::corpus::encode_text(query, &eng.centroids);
+            let top = eng
+                .search_arena_mode(query, "dbsf", 10, 64, 60.0, 0.5, &SearchFilter::default())
+                .ok();
+            let retrieved: Vec<usize> = top
+                .map(|t| t.rrf_hits.into_iter().map(|h| h.doc_id).collect())
+                .unwrap_or_default();
+            let proj = crate::explain::compute_pca_2d(&eng, &qvec, &retrieved, 240);
+            let mut root = BTreeMap::new();
+            root.insert("query".into(), Json::Str(query.into()));
+            root.insert("query_x".into(), Json::Num(proj.query_x as f64));
+            root.insert("query_y".into(), Json::Num(proj.query_y as f64));
+            root.insert(
+                "points".into(),
+                Json::Arr(
+                    proj.points
+                        .into_iter()
+                        .map(|p| {
+                            let mut pm = BTreeMap::new();
+                            pm.insert("doc_id".into(), Json::Num(p.doc_id as f64));
+                            pm.insert("x".into(), Json::Num(p.x as f64));
+                            pm.insert("y".into(), Json::Num(p.y as f64));
+                            pm.insert("category".into(), Json::Str(p.category));
+                            pm.insert("code_token".into(), Json::Str(p.code_token));
+                            pm.insert(
+                                "retrieved_rank".into(),
+                                p.retrieved_rank
+                                    .map(|r| Json::Num(r as f64))
+                                    .unwrap_or(Json::Null),
+                            );
+                            Json::Obj(pm)
+                        })
+                        .collect(),
+                ),
+            );
+            ok_json(Json::Obj(root))
+        }
         ("POST", "/api/v1/compact") => {
             if !check_admin(state, headers) {
                 return err_json(401, "Unauthorized", "admin API key required");
@@ -757,6 +981,18 @@ fn arena_to_json(eng: &HybridEngine, resp: &ArenaResponse) -> Json {
         Json::Num(resp.dist_evals_saved_pct as f64),
     );
     root.insert("rescued_count".into(), Json::Num(resp.rescued_count as f64));
+    root.insert("sharded".into(), Json::Bool(resp.sharded));
+    root.insert(
+        "shard_latencies_us".into(),
+        Json::Arr(
+            resp.shard_latencies_us
+                .iter()
+                .map(|&u| Json::Num(u as f64))
+                .collect(),
+        ),
+    );
+    root.insert("skew_ratio".into(), Json::Num(resp.skew_ratio as f64));
+    root.insert("reranked".into(), Json::Bool(resp.reranked));
 
     let bm25_arr = resp
         .bm25_hits
@@ -812,6 +1048,16 @@ fn arena_to_json(eng: &HybridEngine, resp: &ArenaResponse) -> Json {
                     .unwrap_or(Json::Null),
             );
             m.insert("rescued_by_hybrid".into(), Json::Bool(h.rescued_by_hybrid));
+            let sigs = resp
+                .rerank_signals
+                .get(idx)
+                .map(|v| {
+                    v.iter()
+                        .map(|&s| Json::Str(s.to_string()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            m.insert("rerank_signals".into(), Json::Arr(sigs));
             m.insert(
                 "matched_terms".into(),
                 Json::Arr(

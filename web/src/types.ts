@@ -27,7 +27,9 @@ export interface OverviewData {
   wal_records?: number;
   compactions_total?: number;
   sq8_kb?: number;
+  pq_kb?: number;
   bq_kb?: number;
+  shards?: number;
   searches_total: number;
   prefilter_fallbacks: number;
 }
@@ -52,6 +54,10 @@ export interface SearchResponse {
   latency_us: number;
   dist_evals_saved_pct: number;
   rescued_count: number;
+  sharded?: boolean;
+  shard_latencies_us?: number[];
+  skew_ratio?: number;
+  reranked?: boolean;
   bm25_hits: Array<{ rank: number; score: number; matched_terms: string[]; doc: DocItem }>;
   vector_hits: Array<{ rank: number; distance: number; similarity: number; doc: DocItem }>;
   rrf_hits: Array<{
@@ -60,6 +66,7 @@ export interface SearchResponse {
     bm25_rank: number | null;
     hnsw_rank: number | null;
     rescued_by_hybrid: boolean;
+    rerank_signals?: string[];
     matched_terms: string[];
     doc: DocItem;
   }>;
@@ -135,4 +142,57 @@ export interface QuantResponse {
   dim: number;
   docs_live: number;
   rows: QuantRow[];
+}
+
+export interface ExplainReport {
+  doc_id: number;
+  code_token: string;
+  title: string;
+  query: string;
+  fusion_mode: string;
+  current_rank: number | null;
+  current_alpha: number;
+  bm25_rank: number | null;
+  bm25_score: number;
+  hnsw_rank: number | null;
+  cosine_sim: number;
+  fused_score: number;
+  matched_terms: string[];
+  flip_to_rank1_alpha: number | null;
+  summary: string;
+  topic_contribs: Array<{ topic: string; dot_contrib: number; share_pct: number }>;
+}
+
+export interface TuneCandidate {
+  quant: string;
+  ef_search: number;
+  rescore_k: number;
+  vector_bytes: number;
+  compression_ratio: number;
+  recall_at_10: number;
+  p95_us: number;
+  meets_sla: boolean;
+}
+
+export interface TuneReport {
+  target_recall_pct: number;
+  max_p95_us: number;
+  sla_met: boolean;
+  recommended_fusion: string;
+  recommended: TuneCandidate;
+  candidates: TuneCandidate[];
+}
+
+export interface PcaProjection {
+  query: string;
+  query_x: number;
+  query_y: number;
+  points: Array<{
+    doc_id: number;
+    x: number;
+    y: number;
+    category: string;
+    code_token: string;
+    retrieved_rank: number | null;
+  }>;
 }

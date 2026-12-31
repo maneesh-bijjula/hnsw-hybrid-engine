@@ -1,15 +1,15 @@
 openapi: 3.1.0
 info:
   title: HNSW Hybrid Engine API
-  version: 2.0.0
+  version: 3.0.0
   description: >
     Zero-dependency Rust hybrid retrieval engine combining HNSW (Algorithm 4 diversity
-    heuristic), Scalar Quantization (SQ8 4x), Binary Quantization (BQ 1-bit POPCNT 32x),
-    Okapi BM25 inverted index, Reciprocal Rank Fusion (RRF) & Distribution-Based Score
-    Fusion (DBSF mu+-3sigma), adaptive selective metadata pre-filtering (<5%), exact
-    brute-force Recall@10 vs QPS Pareto frontier benchmarking, 4-way 12-query IR eval
-    suite, crash-safe append-only CRC32C WAL, online tombstone compaction, and atomic
-    CRC32C binary snapshots.
+    heuristic), 4-shard parallel scatter-gather (std::thread::scope), Stage-3
+    proximity/field re-ranker, 4-way vector quantization (FP32 / SQ8 4x / PQ8x256 ADC
+    32x / BQ POPCNT 31.4x), Okapi BM25, DBSF & RRF fusion, Rank-Attribution Explain +
+    counterfactual alpha solver, 2D power-iteration PCA cluster map, empirical SLA
+    Auto-Tuner, crash-safe append-only CRC32C WAL, online tombstone compaction, and
+    atomic CRC32C binary snapshots.
 servers:
   - url: https://hnsw-hybrid-engine.onrender.com
     description: Live Render deployment
@@ -31,8 +31,20 @@ paths:
       responses: { "200": { description: Overview JSON } }
   /api/v1/search:
     post:
-      summary: Side-by-side BM25, HNSW Vector, and fused (fusion_mode=dbsf|rrf) search with adaptive filtering and traversal trace
+      summary: 3-stage search (fusion_mode=dbsf|rrf, sharded=bool, rerank=bool) with adaptive pre-filter and traversal trace
       responses: { "200": { description: ArenaResponse JSON } }
+  /api/v1/explain:
+    post:
+      summary: Mathematical rank attribution (BM25, topic dot contributions, DBSF/RRF) and counterfactual flip-to-#1 alpha
+      responses: { "200": { description: ExplainReport JSON } }
+  /api/v1/autotune:
+    post:
+      summary: Empirical SLA solver returning lowest-RAM (quant, ef/rescore) config for target_recall_pct and max_p95_us
+      responses: { "200": { description: TuneReport JSON } }
+  /api/v1/pca:
+    post:
+      summary: Pure-Rust 2-component power-iteration PCA projecting clusters, query, and retrieved top-K onto [-1,1]^2
+      responses: { "200": { description: PcaProjection JSON } }
   /api/v1/documents:
     get:
       summary: List recent live indexed documents (optional limit query parameter)
@@ -61,7 +73,7 @@ paths:
       responses: { "200": { description: EvalReport JSON } }
   /api/v1/quant-compare:
     get:
-      summary: Live 3-way quantization benchmark comparing FP32 vs SQ8 (4x) vs BQ POPCNT+FP32 rescore (32x)
+      summary: Live 4-way quantization benchmark comparing FP32 vs SQ8 (4x) vs PQ8x256 ADC (32x) vs BQ POPCNT+FP32 rescore (31.4x)
       responses: { "200": { description: QuantResponse JSON } }
   /api/v1/compact:
     post:

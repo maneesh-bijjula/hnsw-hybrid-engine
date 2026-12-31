@@ -13,11 +13,14 @@ use crate::corpus::{
 use crate::hnsw::{HnswConfig, HnswIndex, Metric, SearchTrace};
 use crate::hybrid::{distribution_score_fusion, reciprocal_rank_fusion, FusedHit};
 use crate::persistence::{load_snapshot, save_snapshot, SnapshotStats};
+use crate::pq::PqIndex;
 use crate::quant::{BqIndex, Sq8Index};
+use crate::rerank::rerank_candidates;
 use crate::rng::Rng;
+use crate::shard::{ShardedIndex, SHARD_COUNT};
 use crate::wal::{append_wal, replay_wal, truncate_wal, WalEntry};
 
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "3.0.0";
 
 #[derive(Clone, Debug, Default)]
 pub struct SearchFilter {
@@ -68,6 +71,11 @@ pub struct ArenaResponse {
     pub trace: SearchTrace,
     pub dist_evals_saved_pct: f32,
     pub rescued_count: usize,
+    pub sharded: bool,
+    pub shard_latencies_us: Vec<u64>,
+    pub skew_ratio: f32,
+    pub reranked: bool,
+    pub rerank_signals: Vec<Vec<&'static str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,7 +175,9 @@ impl Default for Metrics {
 pub struct HybridEngine {
     pub hnsw: HnswIndex,
     pub sq8: Sq8Index,
+    pub pq: PqIndex,
     pub bq: BqIndex,
+    pub sharded: ShardedIndex,
     pub bm25: Bm25Index,
     pub docs: Vec<Document>,
     pub ext_to_id: HashMap<String, usize>,
@@ -201,12 +211,16 @@ impl HybridEngine {
         }
 
         let sq8 = Sq8Index::build(&hnsw);
+        let pq = PqIndex::build(&hnsw, 8, 256, 5);
         let bq = BqIndex::build(&hnsw);
+        let sharded = ShardedIndex::build(DIM, &docs, &hnsw);
         let build_time_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Self {
             hnsw,
             sq8,
+            pq,
             bq,
+            sharded,
             bm25,
             docs,
             ext_to_id,
@@ -273,6 +287,32 @@ impl HybridEngine {
         alpha_vec: f32,
         filter: &SearchFilter,
     ) -> Result<ArenaResponse, String> {
+        self.search_arena_v3(
+            query,
+            fusion_mode,
+            false,
+            false,
+            k,
+            ef_search,
+            k_rrf,
+            alpha_vec,
+            filter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_arena_v3(
+        &self,
+        query: &str,
+        fusion_mode: &str,
+        use_sharded: bool,
+        use_rerank: bool,
+        k: usize,
+        ef_search: usize,
+        k_rrf: f32,
+        alpha_vec: f32,
+        filter: &SearchFilter,
+    ) -> Result<ArenaResponse, String> {
         let t0 = Instant::now();
         let k = k.clamp(1, 50);
         let pool_k = (k * 4).max(40);
@@ -303,18 +343,25 @@ impl HybridEngine {
             "hnsw_filtered"
         };
 
+        let mut shard_lats = Vec::new();
+        let mut skew_ratio = 1.0f32;
         let docs_ref = &self.docs;
-        let vec_res = if use_prefilter {
-            let exact = self
-                .hnsw
-                .exact_search(&qvec, pool_k, |id| filter.matches(&docs_ref[id]))?;
+        let (vec_res, bm25_pool) = if use_sharded && !use_prefilter {
+            let sg = self
+                .sharded
+                .scatter_gather(query, &qvec, pool_k, ef_search, |id| {
+                    !self.hnsw.deleted[id] && filter.matches(&docs_ref[id])
+                });
+            shard_lats = sg.shard_latencies_us;
+            skew_ratio = sg.skew_ratio;
             let trace = SearchTrace {
                 entry_point: self.hnsw.entry_point,
                 max_layer: self.hnsw.max_layer,
-                hops: 0,
-                distance_computations: matching_count,
-                layers_visited: 1,
-                path: exact
+                hops: SHARD_COUNT,
+                distance_computations: (pool_k * SHARD_COUNT).min(total_live),
+                layers_visited: self.hnsw.max_layer + 1,
+                path: sg
+                    .vec_hits
                     .iter()
                     .take(12)
                     .map(|&(id, dist)| crate::hnsw::TraceStep {
@@ -324,29 +371,74 @@ impl HybridEngine {
                     })
                     .collect(),
             };
-            crate::hnsw::SearchResult { hits: exact, trace }
+            (
+                crate::hnsw::SearchResult {
+                    hits: sg.vec_hits,
+                    trace,
+                },
+                sg.bm25_hits,
+            )
         } else {
-            self.hnsw.search_filtered(
-                &qvec,
-                pool_k,
-                ef_search.max(pool_k),
-                |id| filter.matches(&docs_ref[id]),
-                true,
-            )?
+            let vr = if use_prefilter {
+                let exact = self
+                    .hnsw
+                    .exact_search(&qvec, pool_k, |id| filter.matches(&docs_ref[id]))?;
+                let trace = SearchTrace {
+                    entry_point: self.hnsw.entry_point,
+                    max_layer: self.hnsw.max_layer,
+                    hops: 0,
+                    distance_computations: matching_count,
+                    layers_visited: 1,
+                    path: exact
+                        .iter()
+                        .take(12)
+                        .map(|&(id, dist)| crate::hnsw::TraceStep {
+                            layer: 0,
+                            node_id: id,
+                            distance: dist,
+                        })
+                        .collect(),
+                };
+                crate::hnsw::SearchResult { hits: exact, trace }
+            } else {
+                self.hnsw.search_filtered(
+                    &qvec,
+                    pool_k,
+                    ef_search.max(pool_k),
+                    |id| filter.matches(&docs_ref[id]),
+                    true,
+                )?
+            };
+            let bp = self
+                .bm25
+                .search(query, pool_k, |id| filter.matches(&docs_ref[id]));
+            (vr, bp)
         };
-
-        let bm25_pool = self
-            .bm25
-            .search(query, pool_k, |id| filter.matches(&docs_ref[id]));
         let mode_norm = if fusion_mode.eq_ignore_ascii_case("dbsf") {
             "dbsf"
         } else {
             "rrf"
         };
-        let rrf_hits = if mode_norm == "dbsf" {
-            distribution_score_fusion(&bm25_pool, &vec_res.hits, alpha_vec, k)
+        let fused_pool = if mode_norm == "dbsf" {
+            distribution_score_fusion(&bm25_pool, &vec_res.hits, alpha_vec, (k * 3).max(20))
         } else {
-            reciprocal_rank_fusion(&bm25_pool, &vec_res.hits, k_rrf, alpha_vec, k)
+            reciprocal_rank_fusion(&bm25_pool, &vec_res.hits, k_rrf, alpha_vec, (k * 3).max(20))
+        };
+        let (rrf_hits, rerank_signals) = if use_rerank {
+            let rr = rerank_candidates(query, &fused_pool, &self.docs, k);
+            let sigs = rr.iter().map(|r| r.signals.clone()).collect();
+            let hits = rr
+                .into_iter()
+                .map(|mut r| {
+                    r.hit.rrf_score = r.final_score;
+                    r.hit
+                })
+                .collect();
+            (hits, sigs)
+        } else {
+            let hits: Vec<FusedHit> = fused_pool.into_iter().take(k).collect();
+            let sigs = vec![Vec::new(); hits.len()];
+            (hits, sigs)
         };
         let rescued_count = rrf_hits.iter().filter(|h| h.rescued_by_hybrid).count();
 
@@ -384,6 +476,11 @@ impl HybridEngine {
             trace: vec_res.trace,
             dist_evals_saved_pct: dist_saved,
             rescued_count,
+            sharded: use_sharded && !use_prefilter,
+            shard_latencies_us: shard_lats,
+            skew_ratio,
+            reranked: use_rerank,
+            rerank_signals,
         })
     }
 
@@ -446,7 +543,9 @@ impl HybridEngine {
         self.docs.push(doc.clone());
         self.ext_to_id.insert(ext_id, id);
         self.sq8 = Sq8Index::build(&self.hnsw);
+        self.pq = PqIndex::build(&self.hnsw, 8, 256, 5);
         self.bq = BqIndex::build(&self.hnsw);
+        self.sharded = ShardedIndex::build(DIM, &self.docs, &self.hnsw);
         self.metrics.upserts_total.fetch_add(1, Ordering::Relaxed);
         Ok(doc)
     }
@@ -509,7 +608,9 @@ impl HybridEngine {
         }
 
         self.sq8 = Sq8Index::build(&new_hnsw);
+        self.pq = PqIndex::build(&new_hnsw, 8, 256, 5);
         self.bq = BqIndex::build(&new_hnsw);
+        self.sharded = ShardedIndex::build(DIM, &new_docs, &new_hnsw);
         self.hnsw = new_hnsw;
         self.bm25 = new_bm25;
         self.docs = new_docs;
@@ -573,6 +674,7 @@ impl HybridEngine {
 
         let fp32_bytes = self.hnsw.vectors.len() * 4;
         let sq8_bytes = self.sq8.memory_bytes();
+        let pq_bytes = self.pq.memory_bytes();
         let bq_bytes = self.bq.memory_bytes();
 
         type SearchFn<'a> = &'a dyn Fn(&[f32]) -> Vec<(usize, f32)>;
@@ -606,7 +708,10 @@ impl HybridEngine {
             measure("SQ8 Int8 + FP32 Rescore (4x)", 8, sq8_bytes, &|q| {
                 self.sq8.search_rescored(&self.hnsw, q, k, 40)
             }),
-            measure("BQ 1-Bit POPCNT + FP32 Rescore (32x)", 1, bq_bytes, &|q| {
+            measure("PQ8x256 ADC + Rescore (32x)", 1, pq_bytes, &|q| {
+                self.pq.search_rescored(&self.hnsw, q, k, 80)
+            }),
+            measure("BQ 1-Bit POPCNT + Rescore (32x)", 1, bq_bytes, &|q| {
                 self.bq.search_rescored(&self.hnsw, q, k, 200)
             }),
         ]

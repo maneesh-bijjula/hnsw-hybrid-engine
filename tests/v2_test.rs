@@ -43,9 +43,9 @@ fn cve_2026_9104_ranks_first_with_bm25_fix_and_dbsf() {
 fn sq8_and_bq_quantization_compression_and_recall() {
     let eng = HybridEngine::build_seeded(SEED_DOCS);
     let rows = eng.quant_compare();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     let sq8 = &rows[1];
-    let bq = &rows[2];
+    let bq = &rows[3];
 
     assert!(
         sq8.compression_ratio >= 3.8,

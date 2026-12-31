@@ -202,7 +202,7 @@ fn http_api_auth_and_metrics_end_to_end() {
 
     let hz = send("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert!(hz.starts_with("HTTP/1.1 200 OK"), "{hz}");
-    assert!(hz.contains("\"version\":\"2.0.0\""));
+    assert!(hz.contains("\"version\":\"3.0.0\""));
 
     let unauth = send("GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert!(unauth.starts_with("HTTP/1.1 401"), "{unauth}");
