@@ -1,12 +1,17 @@
+pub mod autotune;
 pub mod bm25;
 pub mod corpus;
 pub mod crc;
 pub mod engine;
+pub mod explain;
 pub mod hnsw;
 pub mod http;
 pub mod hybrid;
 pub mod json;
 pub mod persistence;
+pub mod pq;
 pub mod quant;
+pub mod rerank;
 pub mod rng;
+pub mod shard;
 pub mod wal;

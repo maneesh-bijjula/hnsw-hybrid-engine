@@ -152,7 +152,34 @@ fn main() {
         8,
     );
     bench_http(
-        "GET /api/v1/quant-compare (FP32/SQ8/BQ)",
+        "Hybrid DBSF 4-Shard + Rerank",
+        &addr,
+        "POST",
+        "/api/v1/search",
+        r#"{"query":"ERR-4091-ZK stale revoke access control","fusion_mode":"dbsf","sharded":true,"rerank":true,"k":8,"ef_search":64}"#,
+        240,
+        8,
+    );
+    bench_http(
+        "POST /api/v1/explain (attribution+α)",
+        &addr,
+        "POST",
+        "/api/v1/explain",
+        r#"{"query":"ERR-4091-ZK stale revoke","doc_id":0,"fusion_mode":"dbsf","alpha":0.5}"#,
+        240,
+        8,
+    );
+    bench_http(
+        "POST /api/v1/pca (2D power-iter)",
+        &addr,
+        "POST",
+        "/api/v1/pca",
+        r#"{"query":"ERR-4091-ZK"}"#,
+        80,
+        4,
+    );
+    bench_http(
+        "GET /api/v1/quant-compare (4-way)",
         &addr,
         "GET",
         "/api/v1/quant-compare",
