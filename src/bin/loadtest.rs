@@ -125,25 +125,25 @@ fn main() {
     println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     bench_http("GET /healthz", &addr, "GET", "/healthz", "", 400, 16);
     bench_http(
-        "Hybrid RRF Search (unfiltered)",
+        "Hybrid DBSF Search (unfiltered)",
         &addr,
         "POST",
         "/api/v1/search",
-        r#"{"query":"ERR-4091-ZK stale revoke access control","k":8,"ef_search":64}"#,
+        r#"{"query":"ERR-4091-ZK stale revoke access control","fusion_mode":"dbsf","k":8,"ef_search":64}"#,
         400,
         16,
     );
     bench_http(
-        "Hybrid RRF Search (tenant pre-filter)",
+        "Hybrid DBSF Search (tenant pre-filter)",
         &addr,
         "POST",
         "/api/v1/search",
-        r#"{"query":"node crash consensus failover","tenant_id":"acme","category":"consensus","k":8}"#,
+        r#"{"query":"CVE-2026-9104","fusion_mode":"dbsf","tenant_id":"globex","category":"authz","min_year":2026,"k":8}"#,
         400,
         16,
     );
     bench_http(
-        "GET /api/v1/evals (12-query IR suite)",
+        "GET /api/v1/evals (4-way IR suite)",
         &addr,
         "GET",
         "/api/v1/evals",
@@ -152,19 +152,28 @@ fn main() {
         8,
     );
     bench_http(
-        "GET /api/v1/frontier (ef=8..256 sweep)",
+        "GET /api/v1/quant-compare (FP32/SQ8/BQ)",
+        &addr,
+        "GET",
+        "/api/v1/quant-compare",
+        "",
+        40,
+        4,
+    );
+    bench_http(
+        "GET /api/v1/frontier (ef=8..256 median)",
         &addr,
         "GET",
         "/api/v1/frontier",
         "",
-        40,
+        20,
         4,
     );
 
     let rep = state.engine.read().unwrap().run_eval_suite();
     println!(
-        "\n12-Query Eval Summary -> BM25 MRR={:.3} (R@10={:.1}%) | Vector MRR={:.3} (R@10={:.1}%) | RRF Hybrid MRR={:.3} (R@10={:.1}%)",
-        rep.bm25.mrr_at_10, rep.bm25.recall_at_10, rep.vector.mrr_at_10, rep.vector.recall_at_10, rep.hybrid.mrr_at_10, rep.hybrid.recall_at_10
+        "\n12-Query Eval Summary -> BM25 MRR={:.3} (R@10={:.1}%) | Vector MRR={:.3} (R@10={:.1}%) | RRF MRR={:.3} (R@10={:.1}%) | DBSF MRR={:.3} (R@10={:.1}%)",
+        rep.bm25.mrr_at_10, rep.bm25.recall_at_10, rep.vector.mrr_at_10, rep.vector.recall_at_10, rep.hybrid.mrr_at_10, rep.hybrid.recall_at_10, rep.dbsf.mrr_at_10, rep.dbsf.recall_at_10
     );
     let _ = std::fs::remove_file("/tmp/hhe-lt.hnsw");
 }

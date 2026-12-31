@@ -273,6 +273,8 @@ fn route(
             let deletes = eng.metrics.deletes_total.load(Ordering::Relaxed);
             let prefilters = eng.metrics.prefilter_fallback_total.load(Ordering::Relaxed);
             let snaps = eng.metrics.snapshots_saved_total.load(Ordering::Relaxed);
+            let comps = eng.metrics.compactions_total.load(Ordering::Relaxed);
+            let wal_recs = eng.metrics.wal_records_appended.load(Ordering::Relaxed);
             let lat_us = eng.metrics.total_latency_us.load(Ordering::Relaxed);
             let dists = eng.metrics.total_dist_evals.load(Ordering::Relaxed);
             let http_tot = state.http_requests_total.load(Ordering::Relaxed);
@@ -281,6 +283,10 @@ fn route(
 # HELP hhe_docs_tombstones Soft-deleted tombstones awaiting compaction.\n# TYPE hhe_docs_tombstones gauge\nhhe_docs_tombstones {}\n\
 # HELP hhe_hnsw_edges Directed graph edges across all layers.\n# TYPE hhe_hnsw_edges gauge\nhhe_hnsw_edges {}\n\
 # HELP hhe_memory_bytes Approximate raw vector + adjacency memory bytes.\n# TYPE hhe_memory_bytes gauge\nhhe_memory_bytes {}\n\
+# HELP hhe_sq8_bytes Scalar-quantized SQ8 vector bytes (4x compression).\n# TYPE hhe_sq8_bytes gauge\nhhe_sq8_bytes {}\n\
+# HELP hhe_bq_bytes Binary-quantized BQ vector bytes (32x compression).\n# TYPE hhe_bq_bytes gauge\nhhe_bq_bytes {}\n\
+# HELP hhe_wal_records Pending WAL records since last compaction.\n# TYPE hhe_wal_records gauge\nhhe_wal_records {}\n\
+# HELP hhe_compactions_total Completed tombstone compactions.\n# TYPE hhe_compactions_total counter\nhhe_compactions_total {}\n\
 # HELP hhe_searches_total Total hybrid/vector/BM25 searches.\n# TYPE hhe_searches_total counter\nhhe_searches_total {}\n\
 # HELP hhe_prefilter_fallbacks_total Selective (<5%) queries routed to exact pre-filter scan.\n# TYPE hhe_prefilter_fallbacks_total counter\nhhe_prefilter_fallbacks_total {}\n\
 # HELP hhe_upserts_total Live document upserts.\n# TYPE hhe_upserts_total counter\nhhe_upserts_total {}\n\
@@ -293,6 +299,10 @@ fn route(
                 eng.hnsw.tombstones(),
                 eng.hnsw.edge_count(),
                 eng.hnsw.memory_bytes_approx(),
+                eng.sq8.memory_bytes(),
+                eng.bq.memory_bytes(),
+                wal_recs,
+                comps,
                 searches,
                 prefilters,
                 upserts,
@@ -348,6 +358,22 @@ fn route(
                 eng.last_crc32c.clone().map(Json::Str).unwrap_or(Json::Null),
             );
             m.insert(
+                "wal_records".into(),
+                Json::Num(eng.metrics.wal_records_appended.load(Ordering::Relaxed) as f64),
+            );
+            m.insert(
+                "compactions_total".into(),
+                Json::Num(eng.metrics.compactions_total.load(Ordering::Relaxed) as f64),
+            );
+            m.insert(
+                "sq8_kb".into(),
+                Json::Num(eng.sq8.memory_bytes() as f64 / 1024.0),
+            );
+            m.insert(
+                "bq_kb".into(),
+                Json::Num(eng.bq.memory_bytes() as f64 / 1024.0),
+            );
+            m.insert(
                 "searches_total".into(),
                 Json::Num(eng.metrics.searches_total.load(Ordering::Relaxed) as f64),
             );
@@ -381,6 +407,10 @@ fn route(
                 .unwrap_or(64);
             let k_rrf = json.get("k_rrf").and_then(|v| v.as_f64()).unwrap_or(60.0) as f32;
             let alpha = json.get("alpha").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+            let fusion_mode = json
+                .get("fusion_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dbsf");
             let filter = SearchFilter {
                 tenant_id: json
                     .get("tenant_id")
@@ -399,7 +429,7 @@ fn route(
                     .map(|y| y as u16),
             };
             let eng = state.engine.read().unwrap();
-            match eng.search_arena(query, k, ef, k_rrf, alpha, &filter) {
+            match eng.search_arena_mode(query, fusion_mode, k, ef, k_rrf, alpha, &filter) {
                 Ok(resp) => ok_json(arena_to_json(&eng, &resp)),
                 Err(e) => err_json(400, "Bad Request", &e),
             }
@@ -557,6 +587,7 @@ fn route(
                     m.insert("bm25_mrr".into(), Json::Num(c.bm25_mrr as f64));
                     m.insert("vec_mrr".into(), Json::Num(c.vec_mrr as f64));
                     m.insert("hybrid_mrr".into(), Json::Num(c.hybrid_mrr as f64));
+                    m.insert("dbsf_mrr".into(), Json::Num(c.dbsf_mrr as f64));
                     m.insert("winner".into(), Json::Str(c.winner.into()));
                     Json::Obj(m)
                 })
@@ -565,8 +596,61 @@ fn route(
             root.insert("bm25".into(), method_json(&rep.bm25));
             root.insert("vector".into(), method_json(&rep.vector));
             root.insert("hybrid".into(), method_json(&rep.hybrid));
+            root.insert("dbsf".into(), method_json(&rep.dbsf));
             root.insert("cases".into(), Json::Arr(cases));
             ok_json(Json::Obj(root))
+        }
+        ("GET", "/api/v1/quant-compare") => {
+            let eng = state.engine.read().unwrap();
+            let rows = eng
+                .quant_compare()
+                .into_iter()
+                .map(|r| {
+                    let mut m = BTreeMap::new();
+                    m.insert("mode".into(), Json::Str(r.mode.into()));
+                    m.insert("bits_per_dim".into(), Json::Num(r.bits_per_dim as f64));
+                    m.insert("vector_bytes".into(), Json::Num(r.vector_bytes as f64));
+                    m.insert(
+                        "compression_ratio".into(),
+                        Json::Num(r.compression_ratio as f64),
+                    );
+                    m.insert("recall_at_10".into(), Json::Num(r.recall_at_10 as f64));
+                    m.insert("avg_latency_us".into(), Json::Num(r.avg_latency_us as f64));
+                    m.insert("qps".into(), Json::Num(r.qps as f64));
+                    Json::Obj(m)
+                })
+                .collect();
+            let mut root = BTreeMap::new();
+            root.insert("dim".into(), Json::Num(eng.hnsw.config.dim as f64));
+            root.insert("docs_live".into(), Json::Num(eng.hnsw.live_count() as f64));
+            root.insert("rows".into(), Json::Arr(rows));
+            ok_json(Json::Obj(root))
+        }
+        ("POST", "/api/v1/compact") => {
+            if !check_admin(state, headers) {
+                return err_json(401, "Unauthorized", "admin API key required");
+            }
+            let sp = state.cfg.snapshot_path.clone();
+            let mut eng = state.engine.write().unwrap();
+            match eng.compact_index(Some(&sp)) {
+                Ok(stats) => {
+                    let mut m = BTreeMap::new();
+                    m.insert("docs_before".into(), Json::Num(stats.docs_before as f64));
+                    m.insert("docs_after".into(), Json::Num(stats.docs_after as f64));
+                    m.insert(
+                        "tombstones_reclaimed".into(),
+                        Json::Num(stats.tombstones_reclaimed as f64),
+                    );
+                    m.insert("edges_after".into(), Json::Num(stats.edges_after as f64));
+                    m.insert("duration_ms".into(), Json::Num(stats.duration_ms));
+                    m.insert(
+                        "crc32c".into(),
+                        stats.crc32c.map(Json::Str).unwrap_or(Json::Null),
+                    );
+                    ok_json(Json::Obj(m))
+                }
+                Err(e) => err_json(500, "Internal Server Error", &e),
+            }
         }
         ("POST", "/api/v1/snapshot") => {
             if !check_admin(state, headers) {
@@ -654,6 +738,7 @@ fn doc_to_json(d: &crate::corpus::Document) -> Json {
 fn arena_to_json(eng: &HybridEngine, resp: &ArenaResponse) -> Json {
     let mut root = BTreeMap::new();
     root.insert("query".into(), Json::Str(resp.query.clone()));
+    root.insert("fusion_mode".into(), Json::Str(resp.fusion_mode.clone()));
     root.insert("k".into(), Json::Num(resp.k as f64));
     root.insert("ef_search".into(), Json::Num(resp.ef_search as f64));
     root.insert("k_rrf".into(), Json::Num(resp.k_rrf as f64));

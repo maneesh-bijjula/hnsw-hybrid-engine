@@ -7,4 +7,6 @@ pub mod http;
 pub mod hybrid;
 pub mod json;
 pub mod persistence;
+pub mod quant;
 pub mod rng;
+pub mod wal;

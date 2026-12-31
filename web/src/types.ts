@@ -24,6 +24,10 @@ export interface OverviewData {
   build_time_ms: number;
   layers: number[];
   last_crc32c: string | null;
+  wal_records?: number;
+  compactions_total?: number;
+  sq8_kb?: number;
+  bq_kb?: number;
   searches_total: number;
   prefilter_fallbacks: number;
 }
@@ -38,6 +42,7 @@ export interface TraceStep {
 
 export interface SearchResponse {
   query: string;
+  fusion_mode: 'rrf' | 'dbsf' | string;
   k: number;
   ef_search: number;
   k_rrf: number;
@@ -104,6 +109,7 @@ export interface EvalCase {
   bm25_mrr: number;
   vec_mrr: number;
   hybrid_mrr: number;
+  dbsf_mrr: number;
   winner: string;
 }
 
@@ -111,5 +117,22 @@ export interface EvalReport {
   bm25: EvalMethodScores;
   vector: EvalMethodScores;
   hybrid: EvalMethodScores;
+  dbsf: EvalMethodScores;
   cases: EvalCase[];
+}
+
+export interface QuantRow {
+  mode: string;
+  bits_per_dim: number;
+  vector_bytes: number;
+  compression_ratio: number;
+  recall_at_10: number;
+  avg_latency_us: number;
+  qps: number;
+}
+
+export interface QuantResponse {
+  dim: number;
+  docs_live: number;
+  rows: QuantRow[];
 }
