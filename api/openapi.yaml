@@ -1,0 +1,69 @@
+openapi: 3.1.0
+info:
+  title: HNSW Hybrid Engine API
+  version: 1.0.0
+  description: >
+    Zero-dependency Rust hybrid retrieval engine combining HNSW (Algorithm 4 diversity
+    heuristic), Okapi BM25 inverted index, Reciprocal Rank Fusion (RRF), adaptive
+    selective metadata pre-filtering (<5%), exact brute-force Recall@10 vs QPS Pareto
+    frontier benchmarking, 12-query IR eval suite, and atomic CRC32C binary snapshots.
+servers:
+  - url: https://hnsw-hybrid-engine.onrender.com
+    description: Live Render deployment
+  - url: http://localhost:8095
+    description: Local server
+paths:
+  /healthz:
+    get:
+      summary: Engine health, version, live doc count, tombstones, dimensions, layers, and zero-dep flag
+      responses: { "200": { description: Healthy } }
+  /metrics:
+    get:
+      summary: Prometheus exposition metrics (docs, edges, memory, searches, prefilter fallbacks, latency)
+      security: [{ AdminKey: [] }]
+      responses: { "200": { description: text/plain Prometheus exposition } }
+  /api/overview:
+    get:
+      summary: Index stats, HNSW parameters (M, ef_construction, metric), layer distribution, and CRC32C status
+      responses: { "200": { description: Overview JSON } }
+  /api/v1/search:
+    post:
+      summary: Side-by-side BM25, HNSW Vector, and RRF Hybrid search with adaptive filtering and traversal trace
+      responses: { "200": { description: ArenaResponse JSON } }
+  /api/v1/documents:
+    get:
+      summary: List recent live indexed documents (optional limit query parameter)
+      responses: { "200": { description: Document list } }
+    post:
+      summary: Upsert a document into both HNSW graph and Okapi BM25 inverted index
+      security: [{ AdminKey: [] }]
+      responses: { "201": { description: Indexed document } }
+  /api/v1/documents/{id}:
+    delete:
+      summary: Soft-delete a document via tombstone flag across HNSW and BM25
+      security: [{ AdminKey: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses: { "200": { description: Tombstone recorded } }
+  /api/v1/frontier:
+    get:
+      summary: Live Recall@10 vs QPS Pareto frontier sweep (ef_search=8..256) against exact brute-force oracle
+      responses: { "200": { description: FrontierResponse JSON } }
+  /api/v1/evals:
+    get:
+      summary: 12-query IR evaluation suite comparing BM25, Vector, and RRF Hybrid (Recall@10, MRR@10, nDCG@10)
+      responses: { "200": { description: EvalReport JSON } }
+  /api/v1/snapshot:
+    post:
+      summary: Atomically save (temp -> fsync -> rename) and reload-verify CRC32C binary snapshot
+      security: [{ AdminKey: [] }]
+      responses: { "200": { description: Verified snapshot metadata } }
+components:
+  securitySchemes:
+    AdminKey:
+      type: apiKey
+      in: header
+      name: X-Admin-Key

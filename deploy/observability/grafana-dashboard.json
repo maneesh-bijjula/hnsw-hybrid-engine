@@ -1,0 +1,30 @@
+{
+  "title": "HNSW Hybrid Engine",
+  "schemaVersion": 39,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Live Docs",
+      "targets": [{ "expr": "hhe_docs_live" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Directed HNSW Edges",
+      "targets": [{ "expr": "hhe_hnsw_edges" }]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Searches / sec",
+      "targets": [{ "expr": "rate(hhe_searches_total[1m])" }]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Pre-Filter Fallbacks / sec (<5% selectivity)",
+      "targets": [{ "expr": "rate(hhe_prefilter_fallbacks_total[1m])" }]
+    }
+  ]
+}

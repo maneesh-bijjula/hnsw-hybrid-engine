@@ -1,0 +1,17 @@
+groups:
+  - name: hnsw_hybrid_engine
+    rules:
+      - alert: HHEHighSearchLatency
+        expr: (rate(hhe_search_latency_microseconds_sum[5m]) / clamp_min(rate(hhe_searches_total[5m]), 1)) > 50000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Average hybrid search latency exceeded 50ms"
+      - alert: HHEHighTombstoneRatio
+        expr: (hhe_docs_tombstones / clamp_min(hhe_docs_live + hhe_docs_tombstones, 1)) > 0.25
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 25% of HNSW nodes are tombstones; schedule compaction"

@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: hnsw-hybrid-engine
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: HHE_PORT
+        value: "8095"
+      - key: HHE_SEED_DOCS
+        value: "1600"
+      - key: HHE_SNAPSHOT_PATH
+        value: /app/data/index.hnsw

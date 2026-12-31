@@ -1,0 +1,26 @@
+[package]
+name = "hnsw-hybrid-engine"
+version = "1.0.0"
+edition = "2021"
+description = "Zero-dependency Rust HNSW vector graph + Okapi BM25 + Reciprocal Rank Fusion hybrid retrieval engine with interactive frontier console."
+license = "MIT"
+repository = "https://github.com/maneesh-bijjula/hnsw-hybrid-engine"
+
+[lib]
+name = "hnsw_hybrid_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hnsw-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "hnsw-loadtest"
+path = "src/bin/loadtest.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
