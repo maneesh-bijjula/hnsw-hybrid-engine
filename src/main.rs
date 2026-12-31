@@ -27,6 +27,7 @@ fn main() {
     let snapshot_path = PathBuf::from(
         env::var("HHE_SNAPSHOT_PATH").unwrap_or_else(|_| "data/index.hnsw".to_string()),
     );
+    let wal_path = snapshot_path.with_extension("wal");
 
     let web_dir = ["web/dist", "../web/dist", "/app/web/dist"]
         .iter()
@@ -39,7 +40,12 @@ fn main() {
         .unwrap_or(SEED_DOCS)
         .clamp(64, 20_000);
 
-    let engine = HybridEngine::build_seeded(doc_count);
+    let mut engine = HybridEngine::build_seeded(doc_count);
+    match engine.attach_and_replay_wal(wal_path.clone()) {
+        Ok(n) if n > 0 => eprintln!("replayed {n} WAL record(s) from {}", wal_path.display()),
+        Ok(_) => {}
+        Err(e) => eprintln!("warning: WAL replay skipped: {e}"),
+    }
     eprintln!(
         "built HNSW+BM25 index: docs={} dim={} edges={} layers={} build_ms={:.1}",
         engine.hnsw.live_count(),

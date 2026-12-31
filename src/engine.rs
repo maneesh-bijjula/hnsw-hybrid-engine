@@ -2,7 +2,7 @@
 //! adaptive metadata filtering, frontier benchmarking, and eval scoring.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -11,11 +11,13 @@ use crate::corpus::{
     build_seed_corpus, encode_text, topic_centroids, Document, EvalQuerySpec, DIM,
 };
 use crate::hnsw::{HnswConfig, HnswIndex, Metric, SearchTrace};
-use crate::hybrid::{reciprocal_rank_fusion, FusedHit};
+use crate::hybrid::{distribution_score_fusion, reciprocal_rank_fusion, FusedHit};
 use crate::persistence::{load_snapshot, save_snapshot, SnapshotStats};
+use crate::quant::{BqIndex, Sq8Index};
 use crate::rng::Rng;
+use crate::wal::{append_wal, replay_wal, truncate_wal, WalEntry};
 
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "2.0.0";
 
 #[derive(Clone, Debug, Default)]
 pub struct SearchFilter {
@@ -52,6 +54,7 @@ impl SearchFilter {
 #[derive(Clone, Debug)]
 pub struct ArenaResponse {
     pub query: String,
+    pub fusion_mode: String,
     pub k: usize,
     pub ef_search: usize,
     pub k_rrf: f32,
@@ -65,6 +68,27 @@ pub struct ArenaResponse {
     pub trace: SearchTrace,
     pub dist_evals_saved_pct: f32,
     pub rescued_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuantRow {
+    pub mode: &'static str,
+    pub bits_per_dim: u8,
+    pub vector_bytes: usize,
+    pub compression_ratio: f32,
+    pub recall_at_10: f32,
+    pub avg_latency_us: f32,
+    pub qps: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompactStats {
+    pub docs_before: usize,
+    pub docs_after: usize,
+    pub tombstones_reclaimed: usize,
+    pub edges_after: usize,
+    pub crc32c: Option<String>,
+    pub duration_ms: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +123,7 @@ pub struct EvalCaseResult {
     pub bm25_mrr: f32,
     pub vec_mrr: f32,
     pub hybrid_mrr: f32,
+    pub dbsf_mrr: f32,
     pub winner: &'static str,
 }
 
@@ -107,6 +132,7 @@ pub struct EvalReport {
     pub bm25: EvalMethodScores,
     pub vector: EvalMethodScores,
     pub hybrid: EvalMethodScores,
+    pub dbsf: EvalMethodScores,
     pub cases: Vec<EvalCaseResult>,
 }
 
@@ -116,6 +142,8 @@ pub struct Metrics {
     pub deletes_total: AtomicU64,
     pub prefilter_fallback_total: AtomicU64,
     pub snapshots_saved_total: AtomicU64,
+    pub compactions_total: AtomicU64,
+    pub wal_records_appended: AtomicU64,
     pub total_latency_us: AtomicU64,
     pub total_dist_evals: AtomicU64,
 }
@@ -128,6 +156,8 @@ impl Default for Metrics {
             deletes_total: AtomicU64::new(0),
             prefilter_fallback_total: AtomicU64::new(0),
             snapshots_saved_total: AtomicU64::new(0),
+            compactions_total: AtomicU64::new(0),
+            wal_records_appended: AtomicU64::new(0),
             total_latency_us: AtomicU64::new(0),
             total_dist_evals: AtomicU64::new(0),
         }
@@ -136,6 +166,8 @@ impl Default for Metrics {
 
 pub struct HybridEngine {
     pub hnsw: HnswIndex,
+    pub sq8: Sq8Index,
+    pub bq: BqIndex,
     pub bm25: Bm25Index,
     pub docs: Vec<Document>,
     pub ext_to_id: HashMap<String, usize>,
@@ -143,6 +175,8 @@ pub struct HybridEngine {
     pub eval_specs: Vec<EvalQuerySpec>,
     pub build_time_ms: f64,
     pub last_crc32c: Option<String>,
+    pub wal_path: Option<PathBuf>,
+    pub wal_truncated_tail: usize,
     pub metrics: Metrics,
 }
 
@@ -166,9 +200,13 @@ impl HybridEngine {
             ext_to_id.insert(doc.external_id.clone(), doc.id);
         }
 
+        let sq8 = Sq8Index::build(&hnsw);
+        let bq = BqIndex::build(&hnsw);
         let build_time_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Self {
             hnsw,
+            sq8,
+            bq,
             bm25,
             docs,
             ext_to_id,
@@ -176,13 +214,59 @@ impl HybridEngine {
             eval_specs,
             build_time_ms,
             last_crc32c: None,
+            wal_path: None,
+            wal_truncated_tail: 0,
             metrics: Metrics::default(),
         }
+    }
+
+    pub fn attach_and_replay_wal(&mut self, path: PathBuf) -> Result<usize, String> {
+        let res = replay_wal(&path)?;
+        self.wal_truncated_tail = res.truncated_tail_bytes;
+        let replayed = res.entries.len();
+        self.wal_path = None;
+        for entry in res.entries {
+            match entry {
+                WalEntry::Upsert {
+                    title,
+                    body,
+                    tenant_id,
+                    category,
+                    year,
+                    code_token,
+                } => {
+                    let _ =
+                        self.upsert_document(title, body, tenant_id, category, year, code_token);
+                }
+                WalEntry::Delete { id_or_ext } => {
+                    let _ = self.delete_document(&id_or_ext);
+                }
+            }
+        }
+        self.wal_path = Some(path);
+        self.metrics
+            .wal_records_appended
+            .store(replayed as u64, Ordering::Relaxed);
+        Ok(replayed)
     }
 
     pub fn search_arena(
         &self,
         query: &str,
+        k: usize,
+        ef_search: usize,
+        k_rrf: f32,
+        alpha_vec: f32,
+        filter: &SearchFilter,
+    ) -> Result<ArenaResponse, String> {
+        self.search_arena_mode(query, "rrf", k, ef_search, k_rrf, alpha_vec, filter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_arena_mode(
+        &self,
+        query: &str,
+        fusion_mode: &str,
         k: usize,
         ef_search: usize,
         k_rrf: f32,
@@ -254,7 +338,16 @@ impl HybridEngine {
         let bm25_pool = self
             .bm25
             .search(query, pool_k, |id| filter.matches(&docs_ref[id]));
-        let rrf_hits = reciprocal_rank_fusion(&bm25_pool, &vec_res.hits, k_rrf, alpha_vec, k);
+        let mode_norm = if fusion_mode.eq_ignore_ascii_case("dbsf") {
+            "dbsf"
+        } else {
+            "rrf"
+        };
+        let rrf_hits = if mode_norm == "dbsf" {
+            distribution_score_fusion(&bm25_pool, &vec_res.hits, alpha_vec, k)
+        } else {
+            reciprocal_rank_fusion(&bm25_pool, &vec_res.hits, k_rrf, alpha_vec, k)
+        };
         let rescued_count = rrf_hits.iter().filter(|h| h.rescued_by_hybrid).count();
 
         let latency_us = t0.elapsed().as_micros() as u64;
@@ -273,6 +366,7 @@ impl HybridEngine {
 
         Ok(ArenaResponse {
             query: query.to_string(),
+            fusion_mode: mode_norm.to_string(),
             k,
             ef_search,
             k_rrf,
@@ -309,27 +403,50 @@ impl HybridEngine {
         let vec = encode_text(&text, &self.centroids);
         let id = self.hnsw.insert(&vec)?;
         let ext_id = format!("doc:{:04}", id);
+        let tenant_id = if tenant_id.trim().is_empty() {
+            "acme".to_string()
+        } else {
+            tenant_id
+        };
+        let category = if category.trim().is_empty() {
+            "search".to_string()
+        } else {
+            category
+        };
+        let year = if year == 0 { 2026 } else { year };
+
+        if let Some(ref wp) = self.wal_path {
+            append_wal(
+                wp,
+                &WalEntry::Upsert {
+                    title: title.clone(),
+                    body: body.clone(),
+                    tenant_id: tenant_id.clone(),
+                    category: category.clone(),
+                    year,
+                    code_token: code_token.clone(),
+                },
+            )?;
+            self.metrics
+                .wal_records_appended
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
         let doc = Document {
             id,
             external_id: ext_id.clone(),
             title,
             body,
-            tenant_id: if tenant_id.trim().is_empty() {
-                "acme".to_string()
-            } else {
-                tenant_id
-            },
-            category: if category.trim().is_empty() {
-                "search".to_string()
-            } else {
-                category
-            },
-            year: if year == 0 { 2026 } else { year },
+            tenant_id,
+            category,
+            year,
             code_token,
         };
         self.bm25.add_document(id, &text);
         self.docs.push(doc.clone());
         self.ext_to_id.insert(ext_id, id);
+        self.sq8 = Sq8Index::build(&self.hnsw);
+        self.bq = BqIndex::build(&self.hnsw);
         self.metrics.upserts_total.fetch_add(1, Ordering::Relaxed);
         Ok(doc)
     }
@@ -347,9 +464,152 @@ impl HybridEngine {
                 "document '{id_or_ext}' already deleted or not found"
             ));
         }
+        if let Some(ref wp) = self.wal_path {
+            append_wal(
+                wp,
+                &WalEntry::Delete {
+                    id_or_ext: id_or_ext.to_string(),
+                },
+            )?;
+            self.metrics
+                .wal_records_appended
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.bm25.mark_deleted(id);
         self.metrics.deletes_total.fetch_add(1, Ordering::Relaxed);
         Ok(id)
+    }
+
+    /// Online tombstone compaction: rebuilds HNSW + BM25 + SQ8 + BQ dropping deleted nodes,
+    /// atomically writes a CRC32C snapshot if `snap_path` is provided, and truncates WAL.
+    pub fn compact_index(&mut self, snap_path: Option<&Path>) -> Result<CompactStats, String> {
+        let t0 = Instant::now();
+        let docs_before = self.docs.len();
+        let tombstones_reclaimed = self.hnsw.tombstones();
+        let cfg = self.hnsw.config.clone();
+        let mut new_hnsw = HnswIndex::new(cfg);
+        let mut new_bm25 = Bm25Index::default();
+        let mut new_docs = Vec::with_capacity(self.hnsw.live_count());
+        let mut new_ext = HashMap::with_capacity(self.hnsw.live_count());
+
+        for doc in &self.docs {
+            if self.hnsw.deleted[doc.id] {
+                continue;
+            }
+            let vec = self.hnsw.vector(doc.id).to_vec();
+            let new_id = new_hnsw.insert(&vec)?;
+            let mut cloned = doc.clone();
+            cloned.id = new_id;
+            new_bm25.add_document(
+                new_id,
+                &format!("{} {} {}", cloned.title, cloned.body, cloned.code_token),
+            );
+            new_ext.insert(cloned.external_id.clone(), new_id);
+            new_docs.push(cloned);
+        }
+
+        self.sq8 = Sq8Index::build(&new_hnsw);
+        self.bq = BqIndex::build(&new_hnsw);
+        self.hnsw = new_hnsw;
+        self.bm25 = new_bm25;
+        self.docs = new_docs;
+        self.ext_to_id = new_ext;
+
+        let mut crc_opt = None;
+        if let Some(sp) = snap_path {
+            let stats = save_snapshot(sp, &self.hnsw, &self.docs)?;
+            self.last_crc32c = Some(stats.crc32c_hex.clone());
+            crc_opt = Some(stats.crc32c_hex);
+            self.metrics
+                .snapshots_saved_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(ref wp) = self.wal_path {
+            truncate_wal(wp)?;
+            self.metrics
+                .wal_records_appended
+                .store(0, Ordering::Relaxed);
+        }
+        self.metrics
+            .compactions_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        Ok(CompactStats {
+            docs_before,
+            docs_after: self.docs.len(),
+            tombstones_reclaimed,
+            edges_after: self.hnsw.edge_count(),
+            crc32c: crc_opt,
+            duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// 3-way quantization benchmark comparing FP32, SQ8 (4x), and BQ+Rescore (32x).
+    pub fn quant_compare(&self) -> Vec<QuantRow> {
+        let mut rng = Rng::from_seed(0x4444_beef_cafe);
+        let n_q = 30usize;
+        let k = 10usize;
+        let mut queries = Vec::with_capacity(n_q);
+        for _ in 0..n_q {
+            let ti = rng.gen_range_usize(self.centroids.len());
+            let mut q = self.centroids[ti];
+            for x in &mut q {
+                *x += rng.next_gaussian() * 0.25;
+            }
+            queries.push(q.to_vec());
+        }
+
+        let truth: Vec<HashSet<usize>> = queries
+            .iter()
+            .map(|q| {
+                self.hnsw
+                    .exact_search(q, k, |_| true)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect()
+            })
+            .collect();
+
+        let fp32_bytes = self.hnsw.vectors.len() * 4;
+        let sq8_bytes = self.sq8.memory_bytes();
+        let bq_bytes = self.bq.memory_bytes();
+
+        type SearchFn<'a> = &'a dyn Fn(&[f32]) -> Vec<(usize, f32)>;
+        let measure = |mode: &'static str, bits: u8, bytes: usize, f: SearchFn<'_>| -> QuantRow {
+            let mut recall_sum = 0.0f32;
+            let t0 = Instant::now();
+            for (qi, q) in queries.iter().enumerate() {
+                let res = f(q);
+                let hits = res.iter().filter(|(id, _)| truth[qi].contains(id)).count();
+                recall_sum += hits as f32 / truth[qi].len().max(1) as f32;
+            }
+            let elapsed_s = t0.elapsed().as_secs_f32().max(1e-6);
+            QuantRow {
+                mode,
+                bits_per_dim: bits,
+                vector_bytes: bytes,
+                compression_ratio: fp32_bytes as f32 / bytes.max(1) as f32,
+                recall_at_10: (recall_sum / n_q as f32) * 100.0,
+                avg_latency_us: (elapsed_s * 1_000_000.0) / n_q as f32,
+                qps: n_q as f32 / elapsed_s,
+            }
+        };
+
+        vec![
+            measure("FP32 Exact HNSW (ef=128)", 32, fp32_bytes, &|q| {
+                self.hnsw
+                    .search(q, k, 128)
+                    .map(|r| r.hits)
+                    .unwrap_or_default()
+            }),
+            measure("SQ8 Int8 + FP32 Rescore (4x)", 8, sq8_bytes, &|q| {
+                self.sq8.search_rescored(&self.hnsw, q, k, 40)
+            }),
+            measure("BQ 1-Bit POPCNT + FP32 Rescore (32x)", 1, bq_bytes, &|q| {
+                self.bq.search_rescored(&self.hnsw, q, k, 200)
+            }),
+        ]
     }
 
     pub fn save_snapshot_to(&mut self, path: &Path) -> Result<SnapshotStats, String> {
@@ -399,26 +659,39 @@ impl HybridEngine {
 
         let mut points = Vec::with_capacity(ef_values.len());
         for &ef in &ef_values {
+            let _ = self.hnsw.search(&queries[0], k, ef);
+            let mut pass_qps = Vec::with_capacity(3);
             let mut lats = Vec::with_capacity(n_queries);
             let mut recall_sum = 0.0f32;
             let mut evals_sum = 0usize;
-            let t_sweep = Instant::now();
 
-            for (qi, q) in queries.iter().enumerate() {
-                let t0 = Instant::now();
-                let res = self.hnsw.search(q, k, ef).expect("search ok");
-                lats.push(t0.elapsed().as_nanos() as f32 / 1000.0);
-                evals_sum += res.trace.distance_computations;
-
-                let hits: usize = res
-                    .hits
-                    .iter()
-                    .filter(|(id, _)| ground_truth[qi].contains(id))
-                    .count();
-                recall_sum += hits as f32 / ground_truth[qi].len().max(1) as f32;
+            for pass in 0..3 {
+                let t_sweep = Instant::now();
+                let mut cur_evals = 0usize;
+                let mut cur_recall = 0.0f32;
+                let mut cur_lats = Vec::with_capacity(n_queries);
+                for (qi, q) in queries.iter().enumerate() {
+                    let t0 = Instant::now();
+                    let res = self.hnsw.search(q, k, ef).expect("search ok");
+                    cur_lats.push(t0.elapsed().as_nanos() as f32 / 1000.0);
+                    cur_evals += res.trace.distance_computations;
+                    let hits: usize = res
+                        .hits
+                        .iter()
+                        .filter(|(id, _)| ground_truth[qi].contains(id))
+                        .count();
+                    cur_recall += hits as f32 / ground_truth[qi].len().max(1) as f32;
+                }
+                let elapsed_s = t_sweep.elapsed().as_secs_f32().max(1e-6);
+                pass_qps.push(n_queries as f32 / elapsed_s);
+                if pass == 0 {
+                    lats = cur_lats;
+                    recall_sum = cur_recall;
+                    evals_sum = cur_evals;
+                }
             }
-
-            let elapsed_s = t_sweep.elapsed().as_secs_f32().max(1e-6);
+            pass_qps.sort_by(|a, b| a.total_cmp(b));
+            let median_qps = pass_qps[1];
             lats.sort_by(|a, b| a.total_cmp(b));
             let avg_evals = evals_sum as f32 / n_queries as f32;
             let saved = (1.0 - avg_evals / live as f32).max(0.0) * 100.0;
@@ -429,7 +702,7 @@ impl HybridEngine {
                 p50_us: pct(&lats, 50.0),
                 p95_us: pct(&lats, 95.0),
                 p99_us: pct(&lats, 99.0),
-                qps: n_queries as f32 / elapsed_s,
+                qps: median_qps,
                 avg_dist_evals: avg_evals,
                 dist_saved_pct: saved,
             });
@@ -444,6 +717,7 @@ impl HybridEngine {
         let (mut b_r, mut b_m, mut b_n) = (0.0f32, 0.0f32, 0.0f32);
         let (mut v_r, mut v_m, mut v_n) = (0.0f32, 0.0f32, 0.0f32);
         let (mut h_r, mut h_m, mut h_n) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut d_r, mut d_m, mut d_n) = (0.0f32, 0.0f32, 0.0f32);
         let mut cases = Vec::with_capacity(self.eval_specs.len());
 
         for spec in &self.eval_specs {
@@ -468,15 +742,18 @@ impl HybridEngine {
                 .map(|r| r.hits)
                 .unwrap_or_default();
             let hyb = reciprocal_rank_fusion(&bm25_pool, &vec_pool, 60.0, 0.5, k);
+            let dbsf_res = distribution_score_fusion(&bm25_pool, &vec_pool, 0.5, k);
 
             let rel: HashSet<usize> = spec.relevant_ids.iter().copied().collect();
             let bm25_ids: Vec<usize> = bm25_pool.iter().take(k).map(|h| h.doc_id).collect();
             let vec_ids: Vec<usize> = vec_pool.iter().take(k).map(|&(id, _)| id).collect();
             let hyb_ids: Vec<usize> = hyb.iter().take(k).map(|h| h.doc_id).collect();
+            let dbsf_ids: Vec<usize> = dbsf_res.iter().take(k).map(|h| h.doc_id).collect();
 
             let (br, bm, bn) = ir_metrics(&bm25_ids, &rel, k);
             let (vr, vm, vn) = ir_metrics(&vec_ids, &rel, k);
             let (hr, hm, hn) = ir_metrics(&hyb_ids, &rel, k);
+            let (dr, dm, dn) = ir_metrics(&dbsf_ids, &rel, k);
 
             b_r += br;
             b_m += bm;
@@ -487,8 +764,13 @@ impl HybridEngine {
             h_r += hr;
             h_m += hm;
             h_n += hn;
+            d_r += dr;
+            d_m += dm;
+            d_n += dn;
 
-            let winner = if hm >= bm && hm >= vm && hr >= br && hr >= vr {
+            let winner = if dm >= bm && dm >= vm && dm >= hm {
+                "dbsf"
+            } else if hm >= bm && hm >= vm {
                 "hybrid"
             } else if bm > vm {
                 "bm25"
@@ -508,6 +790,7 @@ impl HybridEngine {
                 bm25_mrr: bm,
                 vec_mrr: vm,
                 hybrid_mrr: hm,
+                dbsf_mrr: dm,
                 winner,
             });
         }
@@ -528,6 +811,11 @@ impl HybridEngine {
                 recall_at_10: (h_r / n) * 100.0,
                 mrr_at_10: h_m / n,
                 ndcg_at_10: h_n / n,
+            },
+            dbsf: EvalMethodScores {
+                recall_at_10: (d_r / n) * 100.0,
+                mrr_at_10: d_m / n,
+                ndcg_at_10: d_n / n,
             },
             cases,
         }

@@ -1,6 +1,6 @@
 [package]
 name = "hnsw-hybrid-engine"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 description = "Zero-dependency Rust HNSW vector graph + Okapi BM25 + Reciprocal Rank Fusion hybrid retrieval engine with interactive frontier console."
 license = "MIT"

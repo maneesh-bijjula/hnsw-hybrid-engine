@@ -23,3 +23,15 @@
 ## ADR-006: Atomic Versioned Binary Snapshots with CRC32C Castagnoli Trailers
 - **Decision:** Persist vectors, adjacency lists, and UTF-8 document records in a little-endian binary format protected by a CRC32C trailer, written via `tmp → fsync → rename` with strict length sanity bounds before allocation.
 - **Why:** Protects against torn writes, silent bit rot (tested via explicit 1-bit flip rejection), and crafted length OOM attacks during snapshot reload.
+
+## ADR-007: Scalar (`SQ8`) & Binary (`BQ` POPCNT) Quantization with FP32 Re-Scoring
+- **Decision:** Maintain per-dimension min/max affine `SQ8` (`uint8`, `4×` RAM reduction) and mean-centered `BQ` (1-bit packed `u64` Hamming with hardware `POPCNT`, `32×` RAM reduction) alongside `FP32`. Both scan compressed codes first, then re-rank top-`R` candidates with exact `FP32` vectors (`R=40` for `SQ8`, `R=200` for `BQ`).
+- **Why:** Real production vector databases trade memory bandwidth for recall via quantization + oversampled re-scoring. Empirical testing also surfaces honest information-theory limits: on 64-dim embeddings, `SQ8` preserves `>= 95%` Recall@10 while `BQ` needs larger oversampling (`R=200`) than on 768–1536d embeddings.
+
+## ADR-008: Distribution-Based Score Fusion (`DBSF`) & Exact-ID Sub-Token Hygiene
+- **Decision:** Add Qdrant-style `DBSF` (`(s - (μ - 3σ)) / 6σ` with single/tied-hit `1.0` normalization) alongside `RRF` (`k=60`), and stop emitting pure-digit sub-parts (like `"2026"` from `"CVE-2026-9104"`) in the BM25 tokenizer.
+- **Why:** Live `v1.0.0` auditing caught `CVE-2026-9104` losing under pure RRF (`score=37.57` vs year-collision `1.58`) because rank-only fusion discards score magnitude. Combining sub-token hygiene with `DBSF` elevated 12-query `MRR@10` from `0.875` → **`0.958`** (`Recall@10 = 97.5%`).
+
+## ADR-009: Crash-Safe Append-Only `CRC32C` WAL & Online Tombstone Compaction
+- **Decision:** Frame every live `UPSERT` and `DELETE` mutation in an append-only WAL (`[len][op][payload][crc32c]`, `sync_data()`), replay cleanly on startup while discarding torn or corrupt tail bytes, and expose `POST /api/v1/compact` to rebuild compact HNSW/BM25/SQ8/BQ indices, write an atomic CRC32C snapshot, and truncate the WAL.
+- **Why:** Keeps live mutations durable between snapshots without rewriting the full index on every write, and guarantees tombstone buildup never permanently degrades graph navigation.

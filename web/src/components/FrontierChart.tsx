@@ -67,7 +67,7 @@ export function FrontierChart({ points }: { points: FrontierPoint[] }) {
         {points.map((p) => {
           const cx = xOf(p.qps);
           const cy = yOf(p.recall_at_10);
-          const below = p.ef_search === 32 || p.ef_search === 128;
+          const below = p.ef_search === 128;
           return (
             <g key={p.ef_search}>
               <title>{`ef=${p.ef_search}: Recall@10=${p.recall_at_10.toFixed(1)}% · ${Math.round(p.qps)} QPS · p95=${p.p95_us.toFixed(0)}µs`}</title>

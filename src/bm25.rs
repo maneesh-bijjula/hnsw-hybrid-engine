@@ -57,14 +57,16 @@ impl Bm25Index {
             }
             let raw = buf.to_ascii_lowercase();
             buf.clear();
-            // Preserve hyphenated error/incident IDs (e.g., "err-4091-zk") as atomic tokens AND parts!
+            // Preserve hyphenated error/incident IDs (e.g., "err-4091-zk") as atomic tokens
+            // and skip pure numeric sub-parts (e.g., "2026") so years don't pollute exact-ID lookups.
             if raw.contains('-') {
                 let parts: Vec<&str> = raw.split('-').filter(|p| !p.is_empty()).collect();
                 if parts.len() >= 2 {
                     out.push(raw.clone());
                 }
                 for p in parts {
-                    if p.len() >= 2 && !sw.contains(p) {
+                    let is_pure_digits = p.chars().all(|c| c.is_ascii_digit());
+                    if p.len() >= 2 && !is_pure_digits && !sw.contains(p) {
                         out.push(stem_light(p));
                     }
                 }

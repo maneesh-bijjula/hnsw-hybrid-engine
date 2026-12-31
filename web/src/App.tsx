@@ -3,6 +3,7 @@ import {
   Activity,
   Award,
   CheckCircle2,
+  Cpu,
   Database,
   Gauge,
   Network,
@@ -16,9 +17,9 @@ import {
 } from 'lucide-react';
 import { FrontierChart } from './components/FrontierChart';
 import { TraversalViz } from './components/TraversalViz';
-import type { DocItem, EvalReport, FrontierResponse, OverviewData, SearchResponse } from './types';
+import type { DocItem, EvalReport, FrontierResponse, OverviewData, QuantResponse, SearchResponse } from './types';
 
-type Tab = 'arena' | 'traversal' | 'frontier' | 'evals' | 'corpus';
+type Tab = 'arena' | 'traversal' | 'frontier' | 'quant' | 'evals' | 'corpus';
 
 const PRESET_QUERIES = [
   { label: 'Exact ID: ERR-4091-ZK', query: 'ERR-4091-ZK', tenant: '', cat: '' },
@@ -45,6 +46,7 @@ export default function App() {
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [searchRes, setSearchRes] = useState<SearchResponse | null>(null);
   const [frontier, setFrontier] = useState<FrontierResponse | null>(null);
+  const [quant, setQuant] = useState<QuantResponse | null>(null);
   const [evals, setEvals] = useState<EvalReport | null>(null);
   const [docs, setDocs] = useState<DocItem[]>([]);
   const [promText, setPromText] = useState('');
@@ -55,6 +57,7 @@ export default function App() {
   const [query, setQuery] = useState('ERR-4091-ZK');
   const [tenantFilter, setTenantFilter] = useState('');
   const [catFilter, setCatFilter] = useState('');
+  const [fusionMode, setFusionMode] = useState<'dbsf' | 'rrf'>('dbsf');
   const [efSearch, setEfSearch] = useState(64);
   const [alpha, setAlpha] = useState(0.5);
   const [kRrf, setKRrf] = useState(60);
@@ -66,6 +69,7 @@ export default function App() {
   const [newCat, setNewCat] = useState('search');
   const [newCode, setNewCode] = useState('EXP-2026-01');
   const [snapInfo, setSnapInfo] = useState<{ bytes: number; crc32c: string; verified: boolean; docs: number; edges: number } | null>(null);
+  const [compactInfo, setCompactInfo] = useState<{ docs_before: number; docs_after: number; tombstones_reclaimed: number; duration_ms: number; crc32c: string | null } | null>(null);
 
   const flash = useCallback((kind: 'ok' | 'err', msg: string) => {
     setToast({ kind, msg });
@@ -74,14 +78,16 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ov, fr, ev, dl] = await Promise.all([
+      const [ov, fr, qt, ev, dl] = await Promise.all([
         api<OverviewData>('/api/overview'),
         api<FrontierResponse>('/api/v1/frontier'),
+        api<QuantResponse>('/api/v1/quant-compare'),
         api<EvalReport>('/api/v1/evals'),
         api<{ items: DocItem[] }>('/api/v1/documents?limit=15'),
       ]);
       setOverview(ov);
       setFrontier(fr);
+      setQuant(qt);
       setEvals(ev);
       setDocs(dl.items ?? []);
       const mr = await fetch('/metrics');
@@ -92,7 +98,7 @@ export default function App() {
   }, [flash]);
 
   const runSearch = useCallback(
-    async (override?: { query: string; tenant: string; cat: string }) => {
+    async (override?: { query: string; tenant: string; cat: string; mode?: 'dbsf' | 'rrf' }) => {
       const q = (override?.query ?? query).trim();
       if (!q) return;
       setBusy(true);
@@ -101,6 +107,7 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({
             query: q,
+            fusion_mode: override?.mode ?? fusionMode,
             k: 6,
             ef_search: efSearch,
             k_rrf: kRrf,
@@ -116,7 +123,7 @@ export default function App() {
         setBusy(false);
       }
     },
-    [query, tenantFilter, catFilter, efSearch, kRrf, alpha, flash],
+    [query, tenantFilter, catFilter, fusionMode, efSearch, kRrf, alpha, flash],
   );
 
   useEffect(() => {
@@ -178,11 +185,11 @@ export default function App() {
 
       {/* KPI Strip */}
       <section className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-6">
-        <Kpi label="Indexed Docs" value={(overview?.docs_live ?? 0).toLocaleString()} sub={`${overview?.tombstones ?? 0} tombstones`} />
+        <Kpi label="Indexed Docs" value={(overview?.docs_live ?? 0).toLocaleString()} sub={`${overview?.tombstones ?? 0} tombstones · WAL ${overview?.wal_records ?? 0}`} />
         <Kpi label="Graph Edges" value={(overview?.edges ?? 0).toLocaleString()} sub={`${overview?.layers.length ?? 0} HNSW layers`} accent="text-sky-300" />
         <Kpi label="Peak Recall@10" value={bestRecall ? `${bestRecall.recall_at_10.toFixed(1)}%` : '—'} sub="vs exact oracle" accent="text-emerald-300" />
-        <Kpi label="RRF Hybrid MRR" value={evals ? evals.hybrid.mrr_at_10.toFixed(3) : '—'} sub={`BM25 ${evals?.bm25.mrr_at_10.toFixed(2) ?? '—'} · Vec ${evals?.vector.mrr_at_10.toFixed(2) ?? '—'}`} accent="text-amber-300" />
-        <Kpi label="Index RAM" value={`${(overview?.memory_mb ?? 0).toFixed(2)} MB`} sub={`${(overview?.terms ?? 0).toLocaleString()} BM25 terms`} accent="text-cyan-300" />
+        <Kpi label="DBSF / RRF MRR" value={evals ? `${evals.dbsf.mrr_at_10.toFixed(3)}` : '—'} sub={`RRF ${evals?.hybrid.mrr_at_10.toFixed(2) ?? '—'} · Vec ${evals?.vector.mrr_at_10.toFixed(2) ?? '—'}`} accent="text-amber-300" />
+        <Kpi label="SQ8 / BQ Vectors" value={`${overview?.sq8_kb?.toFixed(0) ?? '—'} / ${overview?.bq_kb?.toFixed(0) ?? '—'} KB`} sub="4× / 32× vs FP32" accent="text-cyan-300" />
         <Kpi label="Build Time" value={`${(overview?.build_time_ms ?? 0).toFixed(0)} ms`} sub={`metric: ${overview?.metric ?? 'cosine'}`} />
       </section>
 
@@ -191,10 +198,11 @@ export default function App() {
         {(
           [
             ['arena', 'Hybrid Search Arena', Search],
-            ['traversal', 'Graph Traversal Lab', Network],
-            ['frontier', 'Recall@10 vs QPS Frontier', Gauge],
-            ['evals', 'IR Eval Scorecard (12)', Award],
-            ['corpus', 'Corpus & CRC32C Snapshot', Database],
+            ['traversal', 'Traversal Lab', Network],
+            ['frontier', 'Recall vs QPS Frontier', Gauge],
+            ['quant', 'Quantization Lab (SQ8/BQ)', Cpu],
+            ['evals', 'IR Eval Scorecard (4-Way)', Award],
+            ['corpus', 'Corpus, WAL & Compact', Database],
           ] as const
         ).map(([id, label, Icon]) => (
           <button
@@ -290,11 +298,28 @@ export default function App() {
                 <span className="rounded bg-slate-950 px-2 py-0.5 text-emerald-300">{searchRes.latency_us} µs</span>
                 <span className="rounded bg-slate-950 px-2 py-0.5 text-sky-300">strategy: {searchRes.filter_strategy} ({searchRes.selectivity_pct.toFixed(1)}%)</span>
                 <span className="rounded bg-slate-950 px-2 py-0.5 text-cyan-300">{searchRes.trace.distance_computations} dist evals ({searchRes.dist_evals_saved_pct.toFixed(1)}% saved vs brute-force)</span>
-                <span className="rounded bg-amber-500/15 px-2 py-0.5 text-amber-300">α_vec={alpha.toFixed(2)} · k_rrf={kRrf} · {searchRes.rescued_count} rescued by hybrid</span>
-                <input type="range" min={0} max={1} step={0.1} value={alpha} onChange={(e) => setAlpha(Number(e.target.value))} className="ml-auto w-24 accent-amber-400" title="Vector weight alpha" />
-                <button type="button" onClick={() => setKRrf(kRrf === 60 ? 20 : 60)} className="cursor-pointer rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[10px] hover:border-amber-400">
-                  k={kRrf}
-                </button>
+                <span className="rounded bg-amber-500/15 px-2 py-0.5 text-amber-300">mode={searchRes.fusion_mode.toUpperCase()} · α={alpha.toFixed(2)} · {searchRes.rescued_count} rescued</span>
+                <div className="ml-auto flex items-center gap-1.5">
+                  {(['dbsf', 'rrf'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => {
+                        setFusionMode(m);
+                        void runSearch({ query, tenant: tenantFilter, cat: catFilter, mode: m });
+                      }}
+                      className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] uppercase ${
+                        fusionMode === m ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200' : 'border-slate-700 bg-slate-950 text-slate-400'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                  <input type="range" min={0} max={1} step={0.1} value={alpha} onChange={(e) => setAlpha(Number(e.target.value))} className="w-20 accent-amber-400" title="Vector weight alpha" />
+                  <button type="button" onClick={() => setKRrf(kRrf === 60 ? 20 : 60)} className="cursor-pointer rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[10px] hover:border-amber-400">
+                    k={kRrf}
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -351,19 +376,21 @@ export default function App() {
                 ))}
               </div>
 
-              {/* RRF Hybrid */}
+              {/* Fused Hybrid (DBSF / RRF) */}
               <div className="space-y-2.5 rounded-2xl border border-emerald-500/30 bg-slate-900/60 p-4">
                 <div className="flex items-center justify-between">
                   <h2 className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-emerald-300">
-                    <Sparkles className="h-3.5 w-3.5" /> RRF Hybrid (Fused)
+                    <Sparkles className="h-3.5 w-3.5" /> {searchRes.fusion_mode.toUpperCase()} Hybrid (Fused)
                   </h2>
-                  <span className="font-mono text-[10px] text-emerald-400">k={searchRes.k_rrf}</span>
+                  <span className="font-mono text-[10px] text-emerald-400">
+                    {searchRes.fusion_mode === 'dbsf' ? 'μ±3σ' : `k=${searchRes.k_rrf}`}
+                  </span>
                 </div>
                 {searchRes.rrf_hits.map((h) => (
                   <div key={h.doc.id} className={`rounded-xl border p-3 text-xs ${h.rescued_by_hybrid ? 'border-emerald-500/40 bg-emerald-950/20' : 'border-slate-800 bg-[#060a12]'}`}>
                     <div className="flex items-center justify-between font-mono text-[10px]">
                       <span className="font-bold text-emerald-300">#{h.rank} · {h.doc.code_token}</span>
-                      <span className="text-slate-300">rrf {h.rrf_score.toFixed(4)}</span>
+                      <span className="text-slate-300">{searchRes.fusion_mode} {h.rrf_score.toFixed(4)}</span>
                     </div>
                     <div className="mt-1 font-medium text-white">{h.doc.title}</div>
                     <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-[9.5px]">
@@ -459,13 +486,73 @@ export default function App() {
         </div>
       )}
 
-      {/* 4. IR Eval Scorecard */}
+      {/* 3b. Quantization Lab (FP32 vs SQ8 4x vs BQ POPCNT 32x) */}
+      {tab === 'quant' && quant && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Vector Quantization Lab: FP32 vs SQ8 (4×) vs BQ POPCNT (32×)</h2>
+                <p className="text-xs text-slate-400">
+                  Measured live against exact FP32 oracle across {quant.docs_live.toLocaleString()} vectors ({quant.dim} dims). SQ8 &amp; BQ use top-R FP32 re-scoring to recover Recall@10.
+                </p>
+              </div>
+              <button type="button" onClick={() => void refreshAll()} className="cursor-pointer rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-cyan-300 hover:bg-slate-800">
+                Re-Run Benchmark
+              </button>
+            </div>
+            <div className="grid gap-4 md:grid-cols-3">
+              {quant.rows.map((r, i) => (
+                <div key={r.mode} className={`rounded-2xl border p-4 space-y-3 ${i === 2 ? 'border-cyan-500/40 bg-cyan-950/15' : i === 1 ? 'border-emerald-500/40 bg-emerald-950/15' : 'border-slate-800 bg-[#060a12]'}`}>
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">{r.mode}</span>
+                    <span className="rounded-full bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-amber-300">{r.compression_ratio.toFixed(1)}× smaller</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 font-mono">
+                    <div>
+                      <div className="text-[10px] text-slate-400">Recall@10</div>
+                      <div className="text-xl font-bold text-emerald-300">{r.recall_at_10.toFixed(1)}%</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-400">Vector RAM</div>
+                      <div className="text-xl font-bold text-cyan-300">{(r.vector_bytes / 1024).toFixed(1)} KB</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-400">Avg Latency</div>
+                      <div className="text-sm text-white">{r.avg_latency_us.toFixed(0)} µs</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-400">Throughput</div>
+                      <div className="text-sm text-white">{Math.round(r.qps).toLocaleString()} QPS</div>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px] text-slate-400">
+                      <span>RAM footprint vs FP32</span>
+                      <span>{r.bits_per_dim} bits/dim</span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className={`h-full rounded-full ${i === 2 ? 'bg-cyan-400' : i === 1 ? 'bg-emerald-400' : 'bg-slate-400'}`}
+                        style={{ width: `${Math.max(4, Math.min(100, (100 / r.compression_ratio)))}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. IR Eval Scorecard (4-Way) */}
       {tab === 'evals' && evals && (
         <div className="space-y-4">
-          <div className="grid gap-3 md:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-4">
             <MethodCard title="Okapi BM25 Only" accent="text-amber-300" scores={evals.bm25} note="Strong on exact IDs, weak on paraphrases" />
-            <MethodCard title="HNSW Vector Only" accent="text-sky-300" scores={evals.vector} note="Strong on paraphrases, blind to rare ticket IDs" />
-            <MethodCard title="RRF Hybrid (k=60)" accent="text-emerald-300" scores={evals.hybrid} note="Best overall across mixed workloads" highlight />
+            <MethodCard title="HNSW Vector Only" accent="text-sky-300" scores={evals.vector} note="Strong on paraphrases, blind to rare IDs" />
+            <MethodCard title="RRF Hybrid (k=60)" accent="text-cyan-300" scores={evals.hybrid} note="Rank-only fusion across mixed queries" />
+            <MethodCard title="DBSF Hybrid (μ±3σ)" accent="text-emerald-300" scores={evals.dbsf} note="Preserves magnitude gaps (CVE-2026-9104 #1)" highlight />
           </div>
           <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-slate-900/60">
             <table className="w-full text-left text-xs">
@@ -475,14 +562,15 @@ export default function App() {
                   <th className="px-3.5 py-2.5">Query</th>
                   <th className="px-3.5 py-2.5">BM25 MRR</th>
                   <th className="px-3.5 py-2.5">Vec MRR</th>
-                  <th className="px-3.5 py-2.5">Hybrid MRR</th>
+                  <th className="px-3.5 py-2.5">RRF MRR</th>
+                  <th className="px-3.5 py-2.5">DBSF MRR</th>
                   <th className="px-3.5 py-2.5">Winner</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/80 text-[11px]">
                 {evals.cases.map((c) => (
                   <tr key={c.id}>
-                    <td className="px-3.5 py-2 font-mono">
+                    <td className="whitespace-nowrap px-3.5 py-2 font-mono">
                       <span className="text-cyan-300">{c.id}</span>
                       <span className={`ml-1.5 rounded px-1.5 py-0.5 text-[9.5px] ${
                         c.kind === 'lexical_id' ? 'bg-amber-500/15 text-amber-300' : c.kind === 'semantic' ? 'bg-sky-500/15 text-sky-300' : 'bg-emerald-500/15 text-emerald-300'
@@ -494,7 +582,8 @@ export default function App() {
                     </td>
                     <td className="px-3.5 py-2 font-mono text-amber-200">{c.bm25_mrr.toFixed(3)}</td>
                     <td className="px-3.5 py-2 font-mono text-sky-200">{c.vec_mrr.toFixed(3)}</td>
-                    <td className="px-3.5 py-2 font-mono font-bold text-emerald-300">{c.hybrid_mrr.toFixed(3)}</td>
+                    <td className="px-3.5 py-2 font-mono text-cyan-200">{c.hybrid_mrr.toFixed(3)}</td>
+                    <td className="px-3.5 py-2 font-mono font-bold text-emerald-300">{c.dbsf_mrr.toFixed(3)}</td>
                     <td className="px-3.5 py-2 font-mono uppercase text-[10px]">
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-emerald-300">{c.winner}</span>
                     </td>
@@ -601,27 +690,54 @@ export default function App() {
                 <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-white">
                   <ShieldCheck className="h-4 w-4 text-emerald-300" /> Atomic CRC32C Binary Snapshot
                 </h2>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      const res = await api<{ bytes: number; crc32c: string; verified: boolean; docs: number; edges: number }>('/api/v1/snapshot', { method: 'POST', body: '{}' });
-                      setSnapInfo(res);
-                      flash('ok', `Snapshot verified (${res.crc32c}, ${(res.bytes / 1024).toFixed(1)} KB).`);
-                      await refreshAll();
-                    } catch (err) {
-                      flash('err', err instanceof Error ? err.message : 'Snapshot failed');
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                  className="cursor-pointer rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
-                >
-                  Save &amp; Verify
-                </button>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        const res = await api<{ bytes: number; crc32c: string; verified: boolean; docs: number; edges: number }>('/api/v1/snapshot', { method: 'POST', body: '{}' });
+                        setSnapInfo(res);
+                        flash('ok', `Snapshot verified (${res.crc32c}, ${(res.bytes / 1024).toFixed(1)} KB).`);
+                        await refreshAll();
+                      } catch (err) {
+                        flash('err', err instanceof Error ? err.message : 'Snapshot failed');
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="cursor-pointer rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+                  >
+                    Save &amp; Verify
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        const res = await api<{ docs_before: number; docs_after: number; tombstones_reclaimed: number; duration_ms: number; crc32c: string | null }>('/api/v1/compact', { method: 'POST', body: '{}' });
+                        setCompactInfo(res);
+                        flash('ok', `Compacted index in ${res.duration_ms.toFixed(0)} ms — reclaimed ${res.tombstones_reclaimed} tombstone(s), WAL truncated.`);
+                        await refreshAll();
+                      } catch (err) {
+                        flash('err', err instanceof Error ? err.message : 'Compaction failed');
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="cursor-pointer rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+                  >
+                    Compact &amp; Truncate WAL
+                  </button>
+                </div>
               </div>
+              {compactInfo && (
+                <div className="rounded-xl border border-amber-500/30 bg-[#060a12] p-2.5 font-mono text-[10.5px] text-amber-200">
+                  Compacted: {compactInfo.docs_before} → {compactInfo.docs_after} live · reclaimed {compactInfo.tombstones_reclaimed} tombstone(s) · {compactInfo.duration_ms.toFixed(1)} ms
+                </div>
+              )}
               {snapInfo ? (
                 <div className="rounded-xl border border-emerald-500/30 bg-[#060a12] p-3 font-mono text-[11px] space-y-1">
                   <div className="flex justify-between"><span className="text-slate-400">Integrity</span><span className="text-emerald-300 font-bold">{snapInfo.verified ? 'CRC32C PASS' : 'FAIL'}</span></div>

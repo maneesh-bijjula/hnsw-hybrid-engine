@@ -1,12 +1,15 @@
 openapi: 3.1.0
 info:
   title: HNSW Hybrid Engine API
-  version: 1.0.0
+  version: 2.0.0
   description: >
     Zero-dependency Rust hybrid retrieval engine combining HNSW (Algorithm 4 diversity
-    heuristic), Okapi BM25 inverted index, Reciprocal Rank Fusion (RRF), adaptive
-    selective metadata pre-filtering (<5%), exact brute-force Recall@10 vs QPS Pareto
-    frontier benchmarking, 12-query IR eval suite, and atomic CRC32C binary snapshots.
+    heuristic), Scalar Quantization (SQ8 4x), Binary Quantization (BQ 1-bit POPCNT 32x),
+    Okapi BM25 inverted index, Reciprocal Rank Fusion (RRF) & Distribution-Based Score
+    Fusion (DBSF mu+-3sigma), adaptive selective metadata pre-filtering (<5%), exact
+    brute-force Recall@10 vs QPS Pareto frontier benchmarking, 4-way 12-query IR eval
+    suite, crash-safe append-only CRC32C WAL, online tombstone compaction, and atomic
+    CRC32C binary snapshots.
 servers:
   - url: https://hnsw-hybrid-engine.onrender.com
     description: Live Render deployment
@@ -28,7 +31,7 @@ paths:
       responses: { "200": { description: Overview JSON } }
   /api/v1/search:
     post:
-      summary: Side-by-side BM25, HNSW Vector, and RRF Hybrid search with adaptive filtering and traversal trace
+      summary: Side-by-side BM25, HNSW Vector, and fused (fusion_mode=dbsf|rrf) search with adaptive filtering and traversal trace
       responses: { "200": { description: ArenaResponse JSON } }
   /api/v1/documents:
     get:
@@ -54,8 +57,17 @@ paths:
       responses: { "200": { description: FrontierResponse JSON } }
   /api/v1/evals:
     get:
-      summary: 12-query IR evaluation suite comparing BM25, Vector, and RRF Hybrid (Recall@10, MRR@10, nDCG@10)
+      summary: 4-way 12-query IR evaluation suite comparing BM25, Vector, RRF, and DBSF (Recall@10, MRR@10, nDCG@10)
       responses: { "200": { description: EvalReport JSON } }
+  /api/v1/quant-compare:
+    get:
+      summary: Live 3-way quantization benchmark comparing FP32 vs SQ8 (4x) vs BQ POPCNT+FP32 rescore (32x)
+      responses: { "200": { description: QuantResponse JSON } }
+  /api/v1/compact:
+    post:
+      summary: Rebuild compact HNSW+BM25+SQ8+BQ indices reclaiming tombstones, persist CRC32C snapshot, and truncate WAL
+      security: [{ AdminKey: [] }]
+      responses: { "200": { description: CompactStats JSON } }
   /api/v1/snapshot:
     post:
       summary: Atomically save (temp -> fsync -> rename) and reload-verify CRC32C binary snapshot
